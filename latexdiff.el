@@ -123,6 +123,13 @@ Only useful when not using --flatten."
   :type 'boolean
   :group 'latexdiff)
 
+(defcustom latexdiff-use-direct-git-checkout (eq system-type 'windows-nt)
+  "Whether to extract old revisions directly instead of using git archive.
+This avoids issues with tar on Windows.
+Default is t on Windows systems, nil otherwise."
+  :type 'boolean
+  :group 'latexdiff)
+
 (defcustom latexdiff-additional-preamble ""
   "Additional LaTeX code to add to the preamble of the diff file.
 Can be used to add \\graphicspath or other commands to help with dependencies."
@@ -381,60 +388,167 @@ REV1 and REV2 are the revisions being compared."
                         (expand-file-name latexdiff-output-directory)))
                      ;; Default: make a subdirectory with revision info
                      (t (latexdiff--path-join default-dir
-                                             (format "latexdiff-%s-%s" rev1 rev2))))))
+                                              (format "latexdiff-%s-%s" rev1 rev2))))))
     ;; Create the directory if it doesn't exist
     (unless (file-exists-p output-dir)
       (mkdir output-dir t))
     output-dir))
 
-(defun latexdiff--vc-compile-diff (REV1 REV2)
-  "Use latexdiff to compile a pdf file of the difference between REV1 and REV2."
+(defun latexdiff--git-extract-old-revision (rev file output-file)
+  "Extract content of FILE at REV from git repository and save to OUTPUT-FILE.
+Return t if successful, nil otherwise."
+  (let* ((absolute-file (expand-file-name file))
+         (relative-path (file-relative-name absolute-file (vc-git-root absolute-file)))
+         ;; Try different file extensions if needed
+         (possible-paths (list
+                          relative-path
+                          ;; Try with .tex extension if original is not .tex
+                          (unless (string-match-p "\\.tex$" relative-path)
+                            (concat (file-name-sans-extension relative-path) ".tex"))
+                          ;; Try without extension if it has one
+                          (file-name-sans-extension relative-path)))
+         (success nil))
+
+    ;; Try all possible paths
+    (dolist (path (delq nil possible-paths))
+      (unless success
+        (let ((git-command (format "git show %s:\"%s\"" rev path)))
+          (message "Trying to extract with: %s" git-command)
+          (with-temp-buffer
+            (when (= (call-process-shell-command git-command nil t) 0)
+              (write-region (point-min) (point-max) output-file)
+              (setq success t))))))
+
+    ;; If none of the above worked, try a direct search in the repo
+    (unless success
+      (let ((file-basename (file-name-nondirectory (file-name-sans-extension file))))
+        (message "Trying to locate file by searching repository...")
+        (with-temp-buffer
+          (when (= (call-process-shell-command
+                    (format "git ls-tree -r --name-only %s | grep -i \"%s\""
+                            rev file-basename) nil t) 0)
+            (let ((found-path (string-trim (buffer-string))))
+              (when (not (string= found-path ""))
+                (message "Found possible match: %s" found-path)
+                (with-temp-buffer
+                  (when (= (call-process-shell-command
+                            (format "git show %s:\"%s\"" rev found-path) nil t) 0)
+                    (write-region (point-min) (point-max) output-file)
+                    (setq success t)))))))))
+
+    ;; Report result
+    (if success
+        (progn
+          (message "Successfully extracted revision %s of %s" rev file)
+          t)
+      (message "Error: Failed to extract revision %s of %s" rev file)
+      nil)))
+
+(defun latexdiff--direct-vc-compile-diff (rev1 rev2)
+  "Use direct git checkout to compile diff between REV1 and REV2.
+This is a Windows-friendly alternative to latexdiff-vc."
   (let* ((buffer-file (buffer-file-name))
          (file (file-name-base buffer-file))
-         (diff-dir (latexdiff--prepare-vc-output-directory default-directory REV1 REV2))
-         (latexdiff-vc-options (if latexdiff-flatten
-                                  (append latexdiff-vc-args '("--flatten"))
-                                latexdiff-vc-args))
-         (process nil))
-    (latexdiff--check-if-installed)
+         (diff-dir (latexdiff--prepare-vc-output-directory default-directory rev1 rev2))
+         (old-file (latexdiff--path-join diff-dir (format "%s-%s.tex" file rev1)))
+         (new-file (latexdiff--path-join diff-dir (format "%s-%s.tex" file rev2)))
+         (diff-file (latexdiff--path-join diff-dir (format "%s" file)))
+         (latexdiff-options (if latexdiff-flatten
+                               (append latexdiff-args '("--flatten"))
+                             latexdiff-args))
+         process)
+
+    (message "Using direct git checkout method for Windows compatibility")
+
+    (if (string= rev1 "current")
+        ;; Handle current working copy
+        (copy-file buffer-file new-file t)
+      ;; Extract old revision
+      (unless (latexdiff--git-extract-old-revision rev1 buffer-file old-file)
+        (error "Failed to extract revision %s" rev1)))
+
+    (if (string= rev2 "current")
+        ;; Handle current working copy
+        (copy-file buffer-file new-file t)
+      ;; Extract new revision
+      (unless (latexdiff--git-extract-old-revision rev2 buffer-file new-file)
+        (error "Failed to extract revision %s" rev2)))
+
     (setq latexdiff-runningp t)
-    (message "[%s] Generating latex diff between %s and %s" file REV1 REV2)
-    (message "Using options: %s" latexdiff-vc-options)
+    (message "[%s] Generating latex diff between %s and %s" file rev1 rev2)
+    (message "Using options: %s" latexdiff-options)
+
+    ;; Run latexdiff directly instead of latexdiff-vc
     (setq process (apply #'start-process "latexdiff" " *latexdiff*"
-                         latexdiff-vc-command "--pdf" "--force" "--dir" "--git"
-                         (append latexdiff-vc-options (list "-r" REV1 "-r" REV2 (concat file ".tex")))))
+                         latexdiff-command
+                         (append latexdiff-options (list old-file new-file))))
+
     (process-put process 'diff-dir diff-dir)
     (process-put process 'file file)
-    (process-put process 'rev1 REV1)
-    (process-put process 'rev2 REV2)
-    (process-send-string process "X\n")
-    (set-process-sentinel process 'latexdiff--vc-latexdiff-sentinel)
+    (process-put process 'rev1 rev1)
+    (process-put process 'rev2 rev2)
+
+    ;; Set up sentinel and write to file
+    (set-process-sentinel
+     process
+     (lambda (proc _msg)
+       (when (get-buffer " *latexdiff*")
+         (with-current-buffer " *latexdiff*"
+           (write-region (point-min) (point-max) (concat diff-file ".tex")))
+         (kill-buffer " *latexdiff*"))
+
+       ;; Post-process the generated tex file
+       (latexdiff--post-process-tex-file (concat diff-file ".tex"))
+
+       ;; Run pdflatex
+       (let ((default-directory diff-dir))
+         (message "Running pdflatex on %s.tex" file)
+         (call-process "pdflatex" nil nil nil
+                       "-interaction=nonstopmode"
+                       (concat file ".tex"))
+
+         ;; Check if PDF generated and show
+         (if (not (latexdiff--check-if-file-produced (concat file ".pdf")))
+             (message "[%s] PDF file has not been produced. Try running pdflatex manually." file)
+           (when latexdiff-auto-display
+             (message "[%s] Displaying PDF diff between %s and %s" file rev1 rev2)
+             (latexdiff--display-pdf (concat diff-file ".pdf")))))
+       (setq latexdiff-runningp nil)))
+
     diff-dir))
 
-(defun latexdiff--vc-compile-diff-with-current (REV)
+(defun latexdiff--vc-compile-diff (rev1 rev2)
+  "Use latexdiff to compile a pdf file of the difference between REV1 and REV2."
+  (if latexdiff-use-direct-git-checkout
+      ;; Use our direct git checkout method
+      (latexdiff--direct-vc-compile-diff rev1 rev2)
+    ;; Use regular latexdiff-vc command
+    (let* ((buffer-file (buffer-file-name))
+           (file (file-name-base buffer-file))
+           (diff-dir (latexdiff--prepare-vc-output-directory default-directory rev1 rev2))
+           (latexdiff-vc-options (if latexdiff-flatten
+                                     (append latexdiff-vc-args '("--flatten"))
+                                   latexdiff-vc-args))
+           (process nil))
+      (latexdiff--check-if-installed)
+      (setq latexdiff-runningp t)
+      (message "[%s] Generating latex diff between %s and %s" file rev1 rev2)
+      (message "Using options: %s" latexdiff-vc-options)
+      (setq process (apply #'start-process "latexdiff" " *latexdiff*"
+                           latexdiff-vc-command "--pdf" "--force" "--dir" "--git"
+                           (append latexdiff-vc-options (list "-r" rev1 "-r" rev2 (concat file ".tex")))))
+      (process-put process 'diff-dir diff-dir)
+      (process-put process 'file file)
+      (process-put process 'rev1 rev1)
+      (process-put process 'rev2 rev2)
+      (process-send-string process "X\n")
+      (set-process-sentinel process 'latexdiff--vc-latexdiff-sentinel)
+      diff-dir)))
+
+(defun latexdiff--vc-compile-diff-with-current (rev)
   "Use latexdiff to compile a pdf file.
 Compare the difference between the current state and REV."
-  (let* ((buffer-file (buffer-file-name))
-         (file (file-name-base buffer-file))
-         (diff-dir (latexdiff--prepare-vc-output-directory default-directory "current" REV))
-         (latexdiff-vc-options (if latexdiff-flatten
-                                  (append latexdiff-vc-args '("--flatten"))
-                                latexdiff-vc-args))
-         (process nil))
-    (latexdiff--check-if-installed)
-    (setq latexdiff-runningp t)
-    (message "[%s] Generating latex diff with %s" file REV)
-    (message "Using options: %s" latexdiff-vc-options)
-    (setq process (apply #'start-process "latexdiff" " *latexdiff*"
-                         latexdiff-vc-command "--dir" "--pdf" "--force" "--git"
-                         (append latexdiff-vc-options (list "-r" REV (concat file ".tex")))))
-    (process-put process 'diff-dir diff-dir)
-    (process-put process 'file file)
-    (process-put process 'rev1 "current")
-    (process-put process 'rev2 REV)
-    (process-send-string process "X\n")
-    (set-process-sentinel process 'latexdiff--vc-latexdiff-sentinel)
-    diff-dir))
+  (latexdiff--vc-compile-diff rev "current"))
 
 (defun latexdiff--get-commits-infos ()
   "Return a list with all commits informations."

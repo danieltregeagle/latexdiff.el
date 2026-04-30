@@ -362,6 +362,14 @@ copied so the bibliography renders correctly."
       (when source-dir
         (let ((dir-for-latex (file-name-as-directory
                               (expand-file-name source-dir))))
+          ;; \graphicspath requires graphicx; add it if absent
+          (unless (progn (goto-char (point-min))
+                         (re-search-forward
+                          "\\\\usepackage\\(?:\\[[^]]*\\]\\)?{graphicx}" nil t))
+            (goto-char (point-min))
+            (when (re-search-forward "\\\\documentclass" nil t)
+              (forward-line 1)
+              (insert "\\usepackage{graphicx}\n")))
           (goto-char (point-min))
           (when (re-search-forward "\\\\begin{document}" nil t)
             (beginning-of-line)

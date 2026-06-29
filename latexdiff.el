@@ -339,12 +339,76 @@ for the document name, falling back to any .bbl in SOURCE-DIR."
         (message "Copied %s → %s" (file-name-nondirectory (car bbl-files))
                  (file-name-nondirectory target-bbl))))))
 
+(defun latexdiff--fix-comment-environments ()
+  "Repair `comment'-package environments broken by latexdiff markup.
+When an entire comment-package environment (e.g. from
+\\includecomment{mainbody}) is added or deleted, latexdiff prefixes its
+\\begin{ENV}/\\end{ENV} with markup such as \\DIFaddbegin on the SAME
+line.  The comment package scans line-by-line and only recognizes
+\\end{ENV} at the start of a line, so the prefixed \\end is missed and the
+scanner runs to end-of-file (\"Runaway argument? File ended while
+scanning use of \\next\").  Isolate every comment-environment delimiter
+onto its own line, breaking before it (so \\end{ENV} starts the line) and
+after it (so trailing \\DIF... markers are not swallowed by the scanner).
+Operates on the current buffer; call inside the post-process temp buffer.
+Idempotent: already-isolated delimiters are left untouched."
+  (let ((names '("comment")))
+    ;; Collect comment-environment names declared anywhere (covers
+    ;; \includecomment/\excludecomment/\specialcomment/\generalcomment/
+    ;; \processcomment, including conditional \ifbool{..}{...}{...} forms).
+    (goto-char (point-min))
+    (while (re-search-forward
+            (concat "\\\\\\(?:include\\|exclude\\|special\\|general\\|process\\)"
+                    "comment{\\([^}]+\\)}")
+            nil t)
+      (let ((n (match-string 1)))
+        (unless (member n names) (push n names))))
+    (dolist (name names)
+      (dolist (delim '("begin" "end"))
+        (goto-char (point-min))
+        (let ((re (concat "\\\\" delim "{" (regexp-quote name) "}")))
+          (while (re-search-forward re nil t)
+            ;; Markers track the delimiter across our insertions.
+            (let ((before (copy-marker (match-beginning 0)))
+                  (after (copy-marker (match-end 0) t)))
+              ;; Break AFTER the delimiter if non-whitespace follows on the
+              ;; line (so e.g. a trailing \DIFaddend survives).
+              (goto-char after)
+              (when (looking-at "[ \t]*[^ \t\n]")
+                (skip-chars-forward " \t")
+                (insert "\n"))
+              ;; Break BEFORE the delimiter if non-whitespace precedes it,
+              ;; deleting any intervening spaces so \end{ENV} is flush at
+              ;; the line start (the comment scanner rejects a leading
+              ;; space before \end{ENV}).
+              (goto-char before)
+              (let ((p (point)))
+                (skip-chars-backward " \t")
+                (unless (bolp)
+                  (delete-region (point) p)
+                  (insert "\n")))
+              (goto-char after)
+              (set-marker before nil)
+              (set-marker after nil))))))))
+
 (defun latexdiff--post-process-tex-file (tex-file &optional source-dir)
   "Apply post-processing to TEX-FILE to fix dependency issues.
 SOURCE-DIR, if non-nil, is the directory of the original .tex file.
-A \\graphicspath is injected so pdflatex can find images when the
-diff is compiled in a different directory.  The .bbl file is also
-copied so the bibliography renders correctly."
+Two redirects are injected so the diff compiles in a different
+directory: a \\graphicspath (so pdflatex finds images) and a LaTeX
+kernel \\input@path entry (so \\input, \\include, \\usepackage,
+\\documentclass, \\subfile, \\lstinputlisting find their targets in
+the source dir).  The .bbl file is also copied so the bibliography
+renders correctly.  Comment-package environments whose delimiters
+latexdiff left sharing a line with \\DIF... markup are also repaired
+\(see `latexdiff--fix-comment-environments').
+
+Known limitations (not handled here): spaces in SOURCE-DIR
+\(e.g. C:/My Papers/) still break \\input@path/\\graphicspath
+lookups — use the import package or an 8.3 path.  With
+biblatex+biber the copied .bbl is not standalone (it needs the .bcf
+plus a biber run), so the bbl-copy approach fully works only for
+bibtex/natbib."
   (when (file-exists-p tex-file)
     ;; Copy .bbl file into diff directory with the diff's basename
     (latexdiff--copy-bbl-file tex-file source-dir)
@@ -358,11 +422,38 @@ copied so the bibliography renders correctly."
           (forward-line 1)
           (insert "\\usepackage{import}\n")))
 
-      ;; Inject \graphicspath so pdflatex finds images from the source dir
+      ;; Redirect dependency lookups (images via \graphicspath, and
+      ;; \input/\include/\usepackage/\documentclass/\subfile via the
+      ;; kernel \input@path) back to the source dir.  pdflatex/kpathsea
+      ;; want forward slashes on Windows, so normalize backslashes here
+      ;; (mirrors `latexdiff--git-extract-revision').
       (when source-dir
-        (let ((dir-for-latex (file-name-as-directory
-                              (expand-file-name source-dir))))
-          ;; \graphicspath requires graphicx; add it if absent
+        (let ((dir-for-latex (replace-regexp-in-string
+                              "\\\\" "/"
+                              (file-name-as-directory
+                               (expand-file-name source-dir)))))
+          ;; Inject \input@path redirect before \documentclass (so a
+          ;; local .cls is also found).  \makeatletter is required: @
+          ;; has catcode "other" before \documentclass.  Idempotent via
+          ;; the sentinel comment.
+          (goto-char (point-min))
+          (unless (search-forward
+                   "% >>> latexdiff.el dependency-root" nil t)
+            (goto-char (point-min))
+            (when (re-search-forward "\\\\documentclass" nil t)
+              (beginning-of-line)
+              (insert
+               (format
+                (concat
+                 "%% >>> latexdiff.el dependency-root (auto-injected)\n"
+                 "\\makeatletter\n"
+                 "\\@ifundefined{input@path}"
+                 "{\\def\\input@path{{%s}}}"
+                 "{\\edef\\input@path{{%s}\\input@path}}\n"
+                 "\\makeatother\n")
+                dir-for-latex dir-for-latex))))
+          ;; \graphicspath requires graphicx; add it if absent (graphicx
+          ;; won't fall back to \input@path, so both redirects are needed)
           (unless (progn (goto-char (point-min))
                          (re-search-forward
                           "\\\\usepackage\\(?:\\[[^]]*\\]\\)?{graphicx}" nil t))
@@ -370,10 +461,16 @@ copied so the bibliography renders correctly."
             (when (re-search-forward "\\\\documentclass" nil t)
               (forward-line 1)
               (insert "\\usepackage{graphicx}\n")))
+          ;; Inject \graphicspath, idempotent via the trailing sentinel
+          ;; comment (so regenerating onto already-processed text does
+          ;; not stack duplicate \graphicspath lines).
           (goto-char (point-min))
-          (when (re-search-forward "\\\\begin{document}" nil t)
-            (beginning-of-line)
-            (insert (format "\\graphicspath{{%s}}\n" dir-for-latex)))))
+          (unless (search-forward "% latexdiff.el graphicspath" nil t)
+            (goto-char (point-min))
+            (when (re-search-forward "\\\\begin{document}" nil t)
+              (beginning-of-line)
+              (insert (format "\\graphicspath{{%s}} %% latexdiff.el graphicspath\n"
+                              dir-for-latex))))))
 
       ;; Add any custom preamble if provided
       (when (and latexdiff-additional-preamble
@@ -382,6 +479,11 @@ copied so the bibliography renders correctly."
         (when (re-search-forward "\\\\begin{document}" nil t)
           (beginning-of-line)
           (insert latexdiff-additional-preamble "\n")))
+
+      ;; Repair comment-package environments whose \begin/\end latexdiff
+      ;; left sharing a line with \DIF... markers (else the comment
+      ;; scanner runs away to EOF).
+      (latexdiff--fix-comment-environments)
 
       ;; Write the modified file
       (write-region (point-min) (point-max) tex-file))))
@@ -447,7 +549,7 @@ Returns the full path to the output directory."
                          (expand-file-name latexdiff-output-directory)))
                       (t (latexdiff--join-path
                           (file-name-directory (expand-file-name file1))
-                          "latexdiff-output")))))
+                          "latexdiff/latexdiff-output")))))
     (unless (file-exists-p output-dir)
       (mkdir output-dir t))
     output-dir))
@@ -529,8 +631,9 @@ REV1 and REV2 are the revisions being compared."
                       (if (string= latexdiff-output-directory ".")
                           default-dir
                         (expand-file-name latexdiff-output-directory)))
-                     (t (latexdiff--join-path default-dir
-                                              (format "latexdiff-%s-%s" rev1 rev2))))))
+                     (t (latexdiff--join-path
+                         default-dir
+                         (format "latexdiff/latexdiff-%s-%s" rev1 rev2))))))
     (unless (file-exists-p output-dir)
       (mkdir output-dir t))
     output-dir))
